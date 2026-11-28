@@ -1,7 +1,8 @@
 #!/bin/sh
-# TLS 1.3 negative tests: servers that misbehave in one way each, and a
-# man in the middle that tampers with records. Bhairav OS's tls-test must
-# refuse every one, and accept the two controls. Run inside the toolchain
+# TLS negative tests: servers that misbehave in one way each, a man in the
+# middle that tampers with records, and controls that must be accepted —
+# including two that speak only TLS 1.2. Bhairav OS's tls-test must refuse
+# every misbehaving one, and accept the controls. Run inside the toolchain
 # container after `make` (or: make tls-negative).
 #
 #   sh scripts/tls-negative.sh <iso> <build-dir> <disk-image>
@@ -53,6 +54,12 @@ openssl req -x509 -new -key ca.key -subj "/CN=Bhairav negative-test CA" -days 30
     -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt 2>/dev/null
 key inter; csr inter "Bhairav test intermediate"; sign inter ca ca
 key good; csr good bhairav.test; sign good inter leaf
+# The TLS 1.2 control with an RSA certificate: a normal 2048-bit server key.
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsagood.key 2>/dev/null
+openssl req -new -key rsagood.key -subj "/CN=bhairav.test" -out rsagood.csr 2>/dev/null
+openssl x509 -req -in rsagood.csr -CA inter.crt -CAkey inter.key -CAcreateserial -days 30 -sha256 \
+    -extfile ext.cnf -extensions leaf -out rsagood.crt 2>/dev/null
+key good; csr good bhairav.test; sign good inter leaf
 key other; csr other other.test; sign other inter other
 key client; csr client bhairav.test; sign client inter client
 key notca; csr notca "Not a CA"; sign notca ca notca
@@ -101,6 +108,7 @@ serve 8444 other.crt other.key inter.crt $TLS13
 serve 8445 expired.crt expired.key inter.crt $TLS13
 serve 8446 self.crt good.key - $TLS13
 serve 8447 good.crt good.key inter.crt -tls1_2
+serve 8460 rsagood.crt rsagood.key inter.crt -tls1_2
 serve 8448 client.crt client.key inter.crt $TLS13
 serve 8449 bynotca.crt bynotca.key notca.crt $TLS13
 serve 8450 weak.crt weak.key inter.crt $TLS13 -cipher "DEFAULT:@SECLEVEL=0"

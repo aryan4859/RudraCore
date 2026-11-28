@@ -21,8 +21,13 @@ constexpr u64 HANDSHAKE_CAPACITY = 64 * 1024;
 
 constexpr u8 CHANGE_CIPHER_SPEC = 20, ALERT = 21, HANDSHAKE = 22, APPLICATION_DATA = 23;
 constexpr u8 CLIENT_HELLO = 1, SERVER_HELLO = 2, NEW_SESSION_TICKET = 4, ENCRYPTED_EXTENSIONS = 8,
-             CERTIFICATE = 11, CERTIFICATE_REQUEST = 13, CERTIFICATE_VERIFY = 15, FINISHED = 20, KEY_UPDATE = 24;
+             CERTIFICATE = 11, CERTIFICATE_REQUEST = 13, SERVER_KEY_EXCHANGE = 12, SERVER_HELLO_DONE = 14,
+             CERTIFICATE_VERIFY = 15, CLIENT_KEY_EXCHANGE = 16, FINISHED = 20, KEY_UPDATE = 24,
+             SESSION_TICKET = 35; // TLS 1.2's NewSessionTicket
 constexpr unsigned short AES_128_GCM = 0x1301, CHACHA20_POLY1305 = 0x1303;
+// TLS 1.2 suites: ECDHE x25519, AES-128-GCM, SHA-256 (RFC 5288); we take
+// either certificate kind.
+constexpr unsigned short ECDHE_RSA_AES128 = 0xC02F, ECDHE_ECDSA_AES128 = 0xC02B;
 
 // Hello Retry Request is a ServerHello with this random.
 constexpr u8 RETRY_RANDOM[32] = {0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c,
@@ -84,6 +89,39 @@ void deriveSecret(u8 const secret[32], char const* label, u8 const hash[32], u8 
     expandLabel(secret, label, hash, 32, out, 32);
 }
 
+// The TLS 1.2 pseudo-random function (RFC 5246 §5), with SHA-256: P_hash
+// chained through HMAC. Everything TLS 1.2 derives goes through here (the
+// master secret, the key block, the Finished verify_data).
+void prf12(u8 const* secret, u64 secretLength, char const* label, u8 const* seed, u64 seedLength, u8* out,
+           u64 outLength) {
+    u8 labelSeed[16 + 64];
+    u64 n = 0;
+    while (label[n]) {
+        labelSeed[n] = static_cast<u8>(label[n]);
+        n++;
+    }
+    // (the callers pass labels of at most 14 characters and seeds of at
+    // most 64 bytes, so this always fits)
+    memcpy(labelSeed + n, seed, seedLength);
+    u64 labelSeedLength = n + seedLength;
+
+    u8 a[32], block[32 + sizeof(labelSeed)], t[32];
+    C::hmacSha256(secret, secretLength, labelSeed, labelSeedLength, a); // A(1)
+    u64 done = 0;
+    while (done < outLength) {
+        memcpy(block, a, 32);
+        memcpy(block + 32, labelSeed, labelSeedLength);
+        C::hmacSha256(secret, secretLength, block, 32 + labelSeedLength, t);
+        u64 take = outLength - done < 32 ? outLength - done : 32;
+        memcpy(out + done, t, take);
+        done += take;
+        C::hmacSha256(secret, secretLength, a, 32, a); // A(i+1)
+    }
+    C::wipe(a, sizeof(a));
+    C::wipe(t, sizeof(t));
+    C::wipe(block, sizeof(block));
+}
+
 char const* alertText(u8 code) {
     switch (code) {
     case 40: return "the server refused the handshake (handshake_failure)";
@@ -130,26 +168,49 @@ long Tls::sendRecord(u8 type, u8 const* data, u64 length) {
     while (length) {
         u64 n = length < 16384 ? length : 16384;
         u8* header = record;
-        header[0] = _encrypted ? APPLICATION_DATA : type;
+        header[0] = _encrypted and not _tls12 ? APPLICATION_DATA : type; // 1.2 keeps the type in the clear
         header[1] = 3;
         header[2] = 3;
         u64 total = n;
         if (_encrypted) {
-            u8 inner[16384 + 1];
-            memcpy(inner, data, n);
-            inner[n] = type;
-            total = n + 1 + 16;
-            header[3] = static_cast<u8>(total >> 8);
-            header[4] = static_cast<u8>(total);
             u8 nonce[12];
-            memcpy(nonce, _write.iv, 12);
-            for (int i = 0; i < 8; i++)
-                nonce[4 + i] ^= static_cast<u8>(_write.sequence >> (56 - 8 * i));
-            _write.sequence++;
-            if (_aes)
-                C::aesGcmSeal(_write.key, nonce, header, 5, inner, n + 1, record + 5);
-            else
-                C::chachaPolySeal(_write.key, nonce, header, 5, inner, n + 1, record + 5);
+            if (_tls12) {
+                // AES-GCM as in TLS 1.2 (RFC 5288): the nonce is our fixed
+                // four bytes plus an explicit eight the record carries, and
+                // the AAD is the sequence number and the record header.
+                memcpy(nonce, _write.iv, 4);
+                u8 explicitNonce[8];
+                for (int i = 0; i < 8; i++)
+                    explicitNonce[i] = static_cast<u8>(_write.sequence >> (56 - 8 * i));
+                memcpy(nonce + 4, explicitNonce, 8);
+                u8 aad[13];
+                memcpy(aad, explicitNonce, 8);
+                aad[8] = type;
+                aad[9] = 3;
+                aad[10] = 3;
+                aad[11] = static_cast<u8>(n >> 8);
+                aad[12] = static_cast<u8>(n);
+                _write.sequence++;
+                total = n + 8 + 16;
+                header[3] = static_cast<u8>(total >> 8);
+                header[4] = static_cast<u8>(total);
+                memcpy(record + 5, explicitNonce, 8);
+                C::aesGcmSeal(_write.key, nonce, aad, 13, data, n, record + 5 + 8);
+            } else {
+                u8 inner[16384 + 1];
+                memcpy(inner, data, n);
+                inner[n] = type;
+                total = n + 1 + 16;
+                header[3] = static_cast<u8>(total >> 8);
+                header[4] = static_cast<u8>(total);
+                for (int i = 0; i < 8; i++)
+                    nonce[4 + i] ^= static_cast<u8>(_write.sequence >> (56 - 8 * i));
+                _write.sequence++;
+                if (_aes)
+                    C::aesGcmSeal(_write.key, nonce, header, 5, inner, n + 1, record + 5);
+                else
+                    C::chachaPolySeal(_write.key, nonce, header, 5, inner, n + 1, record + 5);
+            }
         } else {
             header[3] = static_cast<u8>(n >> 8);
             header[4] = static_cast<u8>(n);
@@ -200,8 +261,35 @@ void Tls::setKeys(Direction& d, u8 const secret[32]) {
     d.sequence = 0;
 }
 
-// Decrypts a record in place; `type` becomes the real content type.
+// Decrypts a record in place; `type` becomes the content type. In 1.3 the
+// type rides inside (as the last byte); in 1.2 the record header already
+// said it, and the first eight bytes of the body are the explicit nonce.
 bool Tls::decrypt(Direction& d, u8 const* header, u8* data, u64& length, u8& type) {
+    if (_tls12) {
+        if (length < 8 + 16)
+            return false;
+        u64 plainLength = length - 8 - 16;
+        if (plainLength > 16384)
+            return false;
+        u8 nonce[12], aad[13];
+        memcpy(nonce, d.iv, 4);
+        memcpy(nonce + 4, data, 8); // the explicit part, as the record carried it
+        for (int i = 0; i < 8; i++) // the AAD is the record's sequence number
+            aad[i] = static_cast<u8>(d.sequence >> (56 - 8 * i));
+        d.sequence++;
+        aad[8] = header[0];
+        aad[9] = header[1];
+        aad[10] = header[2];
+        aad[11] = static_cast<u8>(plainLength >> 8);
+        aad[12] = static_cast<u8>(plainLength);
+        memmove(data, data + 8, plainLength);
+        if (not C::aesGcmOpen(d.key, nonce, aad, 13, data, plainLength, data))
+            return false;
+        type = header[0];
+        length = plainLength;
+        return true;
+    }
+
     if (length < 17)
         return false;
     u8 nonce[12];
@@ -253,19 +341,26 @@ long Tls::nextHandshake(u8& type, u8*& body, u64& length) {
         if (r < 0)
             return r;
         if (recordType == CHANGE_CIPHER_SPEC) {
-            // Sent only for old middleboxes: exactly one byte, 1, and only
-            // between ServerHello and the server's Finished.
+            // In 1.3 it's only for old middleboxes: exactly one byte, 1, and
+            // only between ServerHello and the server's Finished. In 1.2 the
+            // server's own ChangeCipherSpec is read in connectTls12.
             if (not _encrypted or recordLength != 1 or data[0] != 1)
                 return fail("the server sent a stray ChangeCipherSpec", Sys::INVALID_ARGUMENT);
             continue;
         }
-        if (_encrypted and recordType == APPLICATION_DATA) {
+        if (_encrypted and not _tls12) {
+            // Once the keys change, handshake messages come only encrypted,
+            // under application data.
+            if (recordType != APPLICATION_DATA)
+                return fail("the server sent an unencrypted handshake message after the key change",
+                            Sys::INVALID_ARGUMENT);
             if (not decrypt(_read, data - 5, data, recordLength, recordType))
                 return fail("a record from the server didn't decrypt", Sys::INVALID_ARGUMENT);
-        } else if (_encrypted and recordType == HANDSHAKE) {
-            // Once the keys change, handshake messages come only encrypted.
-            return fail("the server sent an unencrypted handshake message after the key change",
-                        Sys::INVALID_ARGUMENT);
+        } else if (_encrypted and _tls12 and recordType != CHANGE_CIPHER_SPEC) {
+            // In 1.2 everything after the server's ChangeCipherSpec is
+            // encrypted, whatever the record's type says.
+            if (not decrypt(_read, data - 5, data, recordLength, recordType))
+                return fail("a record from the server didn't decrypt", Sys::INVALID_ARGUMENT);
         }
         if (recordType == ALERT)
             return fail(recordLength >= 2 ? alertText(data[1]) : "alert", Sys::CONNECTION_RESET);
@@ -306,9 +401,11 @@ long Tls::connect(Net& net, long socket, char const* host) {
     w.bytes(random, 32);
     w.u8_(32);
     w.bytes(sessionId, 32);
-    w.u16(4);
+    w.u16(8);
     w.u16(CHACHA20_POLY1305);
     w.u16(AES_128_GCM);
+    w.u16(ECDHE_ECDSA_AES128); // TLS 1.2, for servers with no 1.3
+    w.u16(ECDHE_RSA_AES128);
     w.u8_(1);
     w.u8_(0); // no compression
     u64 extensions = w.begin(2);
@@ -359,6 +456,9 @@ long Tls::connect(Net& net, long socket, char const* host) {
     w.u16(2);
     w.u8_(1);
     w.u8_(1);
+    w.u16(0xff01); // renegotiation_info: we never renegotiate (TLS 1.2 servers expect it)
+    w.u16(1);
+    w.u8_(0);
     w.end(extensions, 2);
     w.end(helloLength, 3);
 
@@ -379,21 +479,25 @@ long Tls::connect(Net& net, long socket, char const* host) {
         return fail("the server didn't answer with a ServerHello", Sys::INVALID_ARGUMENT);
     u8 const* p = message + 4;
     u8 const* end = message + length;
-    if (get16(p) != 0x0303)
+    if (get16(p) != 0x0303) // TLS 1.2 and 1.3 both put 0x0303 here
         return fail("the ServerHello has the wrong legacy version", Sys::INVALID_ARGUMENT);
-    if (C::equal(p + 2, RETRY_RANDOM, 32))
+    u8 const* serverRandom = p + 2;
+    if (C::equal(serverRandom, RETRY_RANDOM, 32))
         return fail("the server wants a different key exchange (HelloRetryRequest)", Sys::INVALID_ARGUMENT);
     p += 2 + 32;
-    // The session id must echo ours (RFC 8446 4.1.3).
-    if (p[0] != 32 or p + 1 + 32 + 5 > end or not C::equal(p + 1, sessionId, 32))
-        return fail("the ServerHello doesn't echo our session id", Sys::INVALID_ARGUMENT);
-    p += 1 + 32;
+    // The session id: TLS 1.3 must echo ours (RFC 8446 4.1.3); a 1.2 server
+    // picks what it likes.
+    u64 idLength = p[0];
+    if (p + 1 + idLength + 3 > end)
+        return fail("the ServerHello is malformed", Sys::INVALID_ARGUMENT);
+    bool echoed = idLength == 32 and C::equal(p + 1, sessionId, 32);
+    p += 1 + idLength;
     unsigned short suite = get16(p);
     if (p[2] != 0)
         return fail("the server chose compression", Sys::INVALID_ARGUMENT);
     p += 3; // suite and compression
     u8 serverKey[32];
-    bool haveKey = false, tls13 = false;
+    bool haveKey = false, tls13 = false, unoffered = false;
     u64 extLength = get16(p);
     p += 2;
     if (p + extLength != end)
@@ -415,13 +519,26 @@ long Tls::connect(Net& net, long socket, char const* host) {
             memcpy(serverKey, v + 4, 32);
             haveKey = true;
         } else {
-            // Only what we asked for may come back (unsupported_extension).
-            return fail("the ServerHello has an extension we didn't offer", Sys::INVALID_ARGUMENT);
+            // In TLS 1.3 only what we asked for may come back; a 1.2 server
+            // may add its own (renegotiation_info, ec_point_formats, ...).
+            if (tls13)
+                return fail("the ServerHello has an extension we didn't offer", Sys::INVALID_ARGUMENT);
+            unoffered = true;
         }
         p = v + n;
     }
-    if (not tls13)
-        return fail("the server only speaks an older TLS (1.2 or below)", Sys::INVALID_ARGUMENT);
+    if (not tls13) {
+        // No supported_versions: the server chose TLS 1.2, and one of the
+        // suites we offer for it.
+        if (suite != ECDHE_RSA_AES128 and suite != ECDHE_ECDSA_AES128)
+            return fail("the server chose a cipher we don't have", Sys::INVALID_ARGUMENT);
+        transcript.update(message, length);
+        return connectTls12(host, random, serverRandom, secretKey, publicKey, transcript);
+    }
+    if (unoffered) // (it may have come before supported_versions)
+        return fail("the ServerHello has an extension we didn't offer", Sys::INVALID_ARGUMENT);
+    if (not echoed)
+        return fail("the ServerHello doesn't echo our session id", Sys::INVALID_ARGUMENT);
     if (not haveKey)
         return fail("the server didn't send an X25519 key", Sys::INVALID_ARGUMENT);
     if (suite != AES_128_GCM and suite != CHACHA20_POLY1305)
@@ -466,7 +583,7 @@ long Tls::connect(Net& net, long socket, char const* host) {
         if (step >= sizeof(ORDER) or type != ORDER[step])
             return fail("the server's handshake messages are out of order", Sys::INVALID_ARGUMENT);
         if (type == CERTIFICATE) {
-            if (long bad = checkCertificates(message, length, host))
+            if (long bad = checkCertificates(message, length, host, true))
                 return bad;
         } else if (type == CERTIFICATE_VERIFY) {
             // Signed: 64 spaces, a label, 0, and the transcript hash so far.
@@ -541,9 +658,172 @@ long Tls::connect(Net& net, long socket, char const* host) {
     return Sys::OK;
 }
 
+// MARK: TLS 1.2 (RFC 5246)
+
+// The server answered our hello without supported_versions: it chose 1.2
+// and one of the ECDHE x25519 + AES-128-GCM suites we offered for that.
+// The certificate chain is checked like in 1.3; the server proves it holds
+// the key by signing its key exchange (our two randoms and the X25519
+// parameters), which is 1.2's equivalent of CertificateVerify. Everything
+// the keys come from goes through the 1.2 PRF.
+long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serverRandom, u8* secretKey,
+                       u8 const* publicKey, Crypto::Sha256& transcript) {
+    _tls12 = true;
+
+    // Certificate, ServerKeyExchange, maybe a CertificateRequest, then
+    // ServerHelloDone — each kind at most once.
+    bool haveCertificate = false, haveKey = false;
+    u8 serverKey[32];
+    for (;;) {
+        u8 type;
+        u8* message;
+        u64 length;
+        long r = nextHandshake(type, message, length);
+        if (r < 0)
+            return r;
+        if (type == CERTIFICATE_REQUEST)
+            return fail("the server wants a client certificate", Sys::INVALID_ARGUMENT);
+        if (type == CERTIFICATE) {
+            if (haveCertificate)
+                return fail("the server sent a second certificate message", Sys::INVALID_ARGUMENT);
+            if (long bad = checkCertificates(message, length, host, false))
+                return bad;
+            haveCertificate = true;
+        } else if (type == SERVER_KEY_EXCHANGE) {
+            if (not haveCertificate or haveKey)
+                return fail("the server's key exchange came at the wrong time", Sys::INVALID_ARGUMENT);
+            u8 const* p = message + 4;
+            u8 const* end = message + length;
+            if (p + 4 + 32 > end or p[0] != 3 or get16(p + 1) != 0x001d or p[3] != 32)
+                return fail("the server's key exchange isn't X25519", Sys::INVALID_ARGUMENT);
+            memcpy(serverKey, p + 4, 32);
+            u8 const* q = p + 4 + 32;
+            unsigned short scheme = get16(q);
+            u64 signatureLength = get16(q + 2);
+            if (q + 4 > end or q + 4 + signatureLength != end)
+                return fail("the server's key exchange signature is malformed", Sys::INVALID_ARGUMENT);
+            static constexpr unsigned short SCHEMES[] = {0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
+                                                         0x0806, 0x0601, 0x0807};
+            bool known = false;
+            for (unsigned short s : SCHEMES)
+                known = known or s == scheme;
+            if (not known)
+                return fail("the server signed its key with an algorithm we didn't offer",
+                            Sys::INVALID_ARGUMENT);
+            u8 content[32 + 32 + 4 + 32]; // both randoms, then the X25519 parameters
+            memcpy(content, clientRandom, 32);
+            memcpy(content + 32, serverRandom, 32);
+            memcpy(content + 64, p, 4 + 32);
+            if (char const* why = X509::verifyHandshakeSignature(_chain.certs[0], _chain.lengths[0], scheme,
+                                                                  q + 4, signatureLength, content, sizeof(content)))
+                return fail(why, Sys::ACCESS_DENIED);
+            _verified = true;
+            _cipher = scheme == 0x0403 or scheme == 0x0503 ? "TLS 1.2, ECDHE-ECDSA, AES-128-GCM"
+                                                          : "TLS 1.2, ECDHE-RSA, AES-128-GCM";
+            haveKey = true;
+        } else if (type == SERVER_HELLO_DONE) {
+            if (not haveCertificate or not haveKey)
+                return fail("the server's handshake messages are out of order", Sys::INVALID_ARGUMENT);
+            transcript.update(message, length);
+            break;
+        } else {
+            return fail("the server's handshake messages are out of order", Sys::INVALID_ARGUMENT);
+        }
+        transcript.update(message, length);
+    }
+
+    // The shared secret, and the keys the 1.2 PRF derives from it: the
+    // master secret from the pre-master secret, then the key block
+    // (client and server write keys, and the fixed IV halves).
+    u8 shared[32];
+    C::x25519(shared, secretKey, serverKey);
+    C::wipe(secretKey, 32);
+    u8 zeros[32] = {};
+    if (C::equal(shared, zeros, 32))
+        return fail("the server's key is invalid", Sys::INVALID_ARGUMENT);
+    u8 master[48];
+    {
+        u8 randoms[64];
+        memcpy(randoms, clientRandom, 32);
+        memcpy(randoms + 32, serverRandom, 32);
+        prf12(shared, 32, "master secret", randoms, 64, master, sizeof(master));
+    }
+    C::wipe(shared, sizeof(shared));
+    {
+        u8 flipped[64], keyBlock[40];
+        memcpy(flipped, serverRandom, 32);
+        memcpy(flipped + 32, clientRandom, 32);
+        prf12(master, sizeof(master), "key expansion", flipped, 64, keyBlock, sizeof(keyBlock));
+        memcpy(_write.key, keyBlock, 16);
+        memcpy(_write.iv, keyBlock + 32, 4);
+        memcpy(_read.key, keyBlock + 16, 16);
+        memcpy(_read.iv, keyBlock + 36, 4);
+        _write.sequence = 0;
+        _read.sequence = 0;
+        C::wipe(keyBlock, sizeof(keyBlock));
+    }
+
+    // ClientKeyExchange, then our ChangeCipherSpec and Finished.
+    u8 exchange[4 + 1 + 32] = {CLIENT_KEY_EXCHANGE, 0, 0, 33, 32};
+    memcpy(exchange + 5, publicKey, 32);
+    transcript.update(exchange, sizeof(exchange));
+    long r = sendRecord(HANDSHAKE, exchange, sizeof(exchange));
+    if (r < 0)
+        return fail("couldn't send the key exchange", r);
+    u8 change = 1;
+    r = sendRecord(CHANGE_CIPHER_SPEC, &change, 1);
+    if (r < 0)
+        return fail("couldn't send the ChangeCipherSpec", r);
+    _encrypted = true;
+    u8 hash[32], verify[12];
+    transcript.peek(hash);
+    prf12(master, sizeof(master), "client finished", hash, 32, verify, sizeof(verify));
+    u8 finished[4 + 12] = {FINISHED, 0, 0, 12};
+    memcpy(finished + 4, verify, sizeof(verify));
+    transcript.update(finished, sizeof(finished));
+    r = sendRecord(HANDSHAKE, finished, sizeof(finished));
+    if (r < 0)
+        return fail("couldn't send Finished", r);
+
+    // The server's ChangeCipherSpec, then its Finished, now encrypted. Its
+    // verify_data covers the transcript through our Finished, so anything
+    // changed on the way fails here.
+    for (;;) {
+        u8 recordType;
+        u8* record;
+        u64 recordLength;
+        r = readRecord(recordType, record, recordLength, 15000);
+        if (r < 0)
+            return r;
+        if (recordType == ALERT)
+            return fail(recordLength >= 2 ? alertText(record[1]) : "alert", Sys::CONNECTION_RESET);
+        if (recordType == CHANGE_CIPHER_SPEC) {
+            if (recordLength != 1 or record[0] != 1)
+                return fail("the server sent a malformed ChangeCipherSpec", Sys::INVALID_ARGUMENT);
+            continue;
+        }
+        if (recordType != HANDSHAKE)
+            return fail("the server sent something unexpected", Sys::INVALID_ARGUMENT);
+        if (not decrypt(_read, record - 5, record, recordLength, recordType))
+            return fail("the server's Finished didn't decrypt", Sys::INVALID_ARGUMENT);
+        if (recordLength != 4 + 12 or record[0] != FINISHED or get24(record + 1) != 12)
+            return fail("the server's Finished is malformed", Sys::INVALID_ARGUMENT);
+        transcript.peek(hash);
+        prf12(master, sizeof(master), "server finished", hash, 32, verify, sizeof(verify));
+        bool matches = C::equal(verify, record + 4, sizeof(verify));
+        C::wipe(master, sizeof(master));
+        C::wipe(verify, sizeof(verify));
+        C::wipe(hash, sizeof(hash));
+        if (not matches)
+            return fail("the server's Finished message doesn't match: the handshake was tampered with",
+                        Sys::INVALID_ARGUMENT);
+        return Sys::OK;
+    }
+}
+
 // Copies the server's certificates out of its Certificate message (the
 // handshake buffer is reused) and checks them against `host`.
-long Tls::checkCertificates(u8 const* message, u64 length, char const* host) {
+long Tls::checkCertificates(u8 const* message, u64 length, char const* host, bool tls13) {
     delete[] _chainData;
     _chainData = new u8[length];
     if (not _chainData)
@@ -552,11 +832,13 @@ long Tls::checkCertificates(u8 const* message, u64 length, char const* host) {
         _chainData[i] = message[i];
     u8 const* p = _chainData + 4;
     u8 const* end = _chainData + length;
-    if (p >= end or p + 1 + p[0] + 3 > end)
+    if (tls13) { // 1.3: a request context (empty for a server)
+        if (p >= end or p[0] != 0)
+            return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
+        p += 1;
+    }
+    if (p + 3 > end)
         return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
-    if (p[0] != 0) // a server's certificate has an empty request context
-        return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
-    p += 1;
     u8 const* listEnd = p + 3 + get24(p);
     p += 3;
     if (listEnd != end)
@@ -615,8 +897,14 @@ long Tls::receive(void* data, u64 capacity, unsigned timeoutMs) {
         }
         if (r < 0)
             return r;
-        if (type != APPLICATION_DATA or not decrypt(_read, record - 5, record, length, type))
+        // 1.3 hides every post-handshake record under application data;
+        // 1.2 keeps the real types in the record headers.
+        if (not _tls12 and type != APPLICATION_DATA)
+            return fail("the server sent something unexpected", Sys::INVALID_ARGUMENT);
+        if (not decrypt(_read, record - 5, record, length, type))
             return fail("a record from the server didn't decrypt", Sys::INVALID_ARGUMENT);
+        if (_tls12 and type != APPLICATION_DATA and type != ALERT and type != HANDSHAKE)
+            return fail("the server sent something unexpected", Sys::INVALID_ARGUMENT);
         if (type == ALERT) {
             _closed = true;
             forgetKeys();
@@ -628,13 +916,17 @@ long Tls::receive(void* data, u64 capacity, unsigned timeoutMs) {
         }
         if (type == HANDSHAKE) {
             // After the handshake: session tickets (ignored) and key updates,
-            // each whole inside this record.
+            // each whole inside this record. In 1.2 there are no key updates,
+            // and anything beyond a session ticket is a renegotiation we
+            // refuse.
             u64 at = 0;
             while (at < length) {
                 if (at + 4 > length or get24(record + at + 1) > length - at - 4)
                     return fail("the server sent a malformed post-handshake message", Sys::INVALID_ARGUMENT);
                 u64 n = get24(record + at + 1);
                 if (record[at] == KEY_UPDATE) {
+                    if (_tls12)
+                        return fail("the server sent an unexpected post-handshake message", Sys::INVALID_ARGUMENT);
                     if (n != 1 or record[at + 4] > 1)
                         return fail("the server sent a malformed KeyUpdate", Sys::INVALID_ARGUMENT);
                     u8 next[32];
@@ -650,7 +942,7 @@ long Tls::receive(void* data, u64 capacity, unsigned timeoutMs) {
                         setKeys(_write, _writeSecret);
                     }
                     C::wipe(next, 32);
-                } else if (record[at] != NEW_SESSION_TICKET) {
+                } else if (record[at] != NEW_SESSION_TICKET and record[at] != SESSION_TICKET) {
                     return fail("the server sent an unexpected post-handshake message", Sys::INVALID_ARGUMENT);
                 }
                 at += 4 + n;

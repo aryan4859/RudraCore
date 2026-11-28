@@ -1,6 +1,8 @@
 #pragma once
 
-// Kapalaframe: TLS 1.3 client connections (RFC 8446), for HTTPS.
+// Kapalaframe: TLS client connections for HTTPS: TLS 1.3 (RFC 8446) when
+// the server speaks it, else TLS 1.2 (RFC 5246, ECDHE x25519 with
+// AES-128-GCM and SHA-256).
 //
 //   long socket = net.tcpConnect(address, 443);
 //   Tls tls;
@@ -11,9 +13,10 @@
 //   tls.close();
 //
 // Key exchange: X25519. Ciphers: ChaCha20-Poly1305 or AES-128-GCM, with
-// SHA-256. The connection is encrypted and protected against tampering,
-// but the server's certificate is NOT checked yet: it could be an
-// impostor (a "man in the middle"). verified() says so.
+// SHA-256. The server must prove it's `host`: a certificate chain to a
+// trusted root (roots.bin) naming it, valid now, and a signature from
+// that certificate's key (CertificateVerify in 1.3, ServerKeyExchange in
+// 1.2). verified() says whether it did.
 
 #include <kapala/crypto.h>
 #include <kapala/net.h>
@@ -65,21 +68,24 @@ public:
 private:
     struct Direction {
         u8 key[32];
-        u8 iv[12];
+        u8 iv[12]; // TLS 1.3: the whole 12; TLS 1.2: the first 4 (the rest is per record)
         unsigned long sequence = 0;
     };
 
     long fail(char const* why, long code);
+    long connectTls12(char const* host, u8 const* clientRandom, u8 const* serverRandom, u8* secretKey,
+                      u8 const* publicKey, Crypto::Sha256& transcript);
     long readRecord(u8& type, u8*& data, unsigned long& length, unsigned timeoutMs);
     long sendRecord(u8 type, u8 const* data, unsigned long length);
     void setKeys(Direction& d, u8 const secret[32]);
     bool decrypt(Direction& d, u8 const* header, u8* data, unsigned long& length, u8& type);
     long nextHandshake(u8& type, u8*& body, unsigned long& length);
-    long checkCertificates(u8 const* message, unsigned long length, char const* host);
+    long checkCertificates(u8 const* message, unsigned long length, char const* host, bool tls13);
 
     Net* _net = nullptr;
     long _socket = -1;
-    bool _aes = false;     // AES-128-GCM, else ChaCha20-Poly1305
+    bool _aes = false;     // AES-128-GCM, else ChaCha20-Poly1305 (TLS 1.3)
+    bool _tls12 = false;    // the negotiated version (TLS 1.2 has its own record layout)
     bool _encrypted = false;
     bool _closed = false;
     bool _cleanClose = false;

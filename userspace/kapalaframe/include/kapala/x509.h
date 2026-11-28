@@ -25,8 +25,9 @@ struct Chain {
 // Signatures: RSA PKCS #1 (SHA-256/384/512), ECDSA P-256/P-384, Ed25519.
 char const* verifyChain(Chain const& chain, char const* host, unsigned long now, unsigned char const* roots);
 
-// Checks a TLS 1.3 CertificateVerify signature (`scheme` from the
-// handshake) of `content` with the key in the leaf certificate. nullptr if good.
+// Checks a handshake signature (`scheme` from the handshake) of `content`
+// with the key in the leaf certificate: TLS 1.3's CertificateVerify and
+// TLS 1.2's ServerKeyExchange. nullptr if good.
 char const* verifyHandshakeSignature(unsigned char const* leaf, unsigned long leafLength, unsigned scheme,
                                      unsigned char const* signature, unsigned long signatureLength,
                                      unsigned char const* content, unsigned long contentLength);

@@ -279,7 +279,7 @@ void negativeTests(Net& net) {
         {8444, "wrong host name", false, false},
         {8445, "expired certificate", false, false},
         {8446, "self-signed certificate", false, false},
-        {8447, "TLS 1.2 only", false, false},
+        {8447, "control: a server that speaks only TLS 1.2", true, false},
         {8448, "certificate for client authentication only (EKU)", false, false},
         {8449, "intermediate that isn't a CA", false, false},
         {8450, "1024-bit RSA key", false, false},
@@ -292,6 +292,7 @@ void negativeTests(Net& net) {
         {8457, "plaintext handshake injected after ServerHello", false, false},
         {8458, "response cut short without close_notify", false, true},
         {8459, "control: the same page in full", true, true},
+        {8460, "control: TLS 1.2 with an RSA certificate", true, false},
     };
     unsigned address = 0;
     net.resolve("10.0.2.2", address);
