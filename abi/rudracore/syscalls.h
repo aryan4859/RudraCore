@@ -377,6 +377,8 @@ enum InitHandle : Handle {
     INIT_HANDLE_FIRMWARE_PORTS = 9, // ACPI: I/O ports, except those the kernel and drivers own
     INIT_HANDLE_SCI = 10,           // ACPI: the SCI interrupt (events: power button, GPEs), if it has a line of its own
     INIT_HANDLE_STORAGE_PORTS = 11, // IDE only: the primary channel's ports, 0x1F0-0x1F7
+    INIT_HANDLE_USB = 12,       // PCI device: a USB host controller (xHCI), if there is one
+    INIT_HANDLE_USB_IRQ = 13,   // its interrupt line, if the line is usable (else the driver polls)
 };
 
 struct SystemInfo {

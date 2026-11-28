@@ -36,11 +36,13 @@ constexpr uint64_t HHDM_OFFSET = 0xffff800000000000;
 //   2: BootInfo.flags (verified boot, Secure Boot, diagnostic mode)
 //   3: BootInfo.mode (normal, safe, recovery)
 //   4: BootInfo.efiRuntime and the EFI runtime region types (the boot-attempt
-//      counter is cleared through UEFI variables). v3 is still spoken to a
-//      kernel that takes at most v3: then BootInfo ends before efiRuntime
-//      (size V3_SIZE) and the new region types read as reserved.
-constexpr uint32_t VERSION = 4;
-constexpr uint32_t MIN_VERSION = 3; // the oldest the loader still speaks
+//      counter is cleared through UEFI variables)
+//   5: BootInfo.modules grew from 32 to 64 entries (more drivers and apps in
+//      the boot image). The layout of everything before `efiRuntime` moved,
+//      so older kernels can't be handed a v5 BootInfo: the loader no longer
+//      speaks v3 or v4, and older kernels must boot with their own image.
+constexpr uint32_t VERSION = 5;
+constexpr uint32_t MIN_VERSION = 5; // the oldest the loader still speaks
 
 // What the chosen boot entry asks of the system (BootInfo.mode).
 enum BootMode : uint32_t {
@@ -127,7 +129,7 @@ struct Module {
 
 struct BootInfo {
     static constexpr uint32_t MAX_REGIONS = 256;
-    static constexpr uint32_t MAX_MODULES = 32;
+    static constexpr uint32_t MAX_MODULES = 64;
 
     uint64_t magic; // MAGIC
     uint32_t version;
@@ -156,14 +158,13 @@ struct BootInfo {
     uint64_t efiRuntime; // physical address of the UEFI runtime services table, or 0
 };
 
-constexpr uint32_t V3_SIZE = __builtin_offsetof(BootInfo, efiRuntime);
-
 static_assert(sizeof(BootCount) == 16);
 static_assert(sizeof(MemoryRegion) == 24);
 static_assert(sizeof(Framebuffer) == 40);
 static_assert(sizeof(Module) == 48);
 static_assert(sizeof(KernelHeader) == 24);
-static_assert(V3_SIZE == 16 + 48 + 8 + 32 + 40 + 8 + 24 * 256 + 8 + 48 * 32);
-static_assert(sizeof(BootInfo) == V3_SIZE + 8);
+static_assert(__builtin_offsetof(BootInfo, efiRuntime) ==
+              16 + 48 + 8 + 32 + 40 + 8 + 24 * 256 + 8 + 48 * 64);
+static_assert(sizeof(BootInfo) == __builtin_offsetof(BootInfo, efiRuntime) + 8);
 
 } // namespace Shool

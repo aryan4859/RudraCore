@@ -52,7 +52,7 @@ struct Module {
 // boot protocol (Limine today, ShoolLoader later).
 struct Info {
     static constexpr usize MAX_REGIONS = 256;
-    static constexpr usize MAX_MODULES = 32;
+    static constexpr usize MAX_MODULES = 64;
 
     bool protocolSupported; // false: unusable (an unknown protocol, or it failed validation)
     char loaderName[64];

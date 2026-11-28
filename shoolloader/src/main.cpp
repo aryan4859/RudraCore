@@ -219,7 +219,7 @@ uint32_t chooseEntry(Config const& config, bool& diagnostic, bool& picked) {
         allocatePages(alignUp(sizeof(Shool::BootInfo), PAGE_SIZE) / PAGE_SIZE, Efi::SHOOL_RECLAIMABLE));
     info->magic = Shool::MAGIC;
     info->version = kernel.protocol;
-    info->size = kernel.protocol >= 4 ? sizeof(Shool::BootInfo) : Shool::V3_SIZE;
+    info->size = sizeof(Shool::BootInfo);
     info->efiRuntime = reinterpret_cast<uint64_t>(system->runtimeServices); // (UEFI identity-maps: physical)
     copyName(info->loaderName, sizeof(info->loaderName), NAME);
     copyName(info->loaderVersion, sizeof(info->loaderVersion), VERSION);

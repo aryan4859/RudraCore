@@ -111,7 +111,9 @@ SIGNED_BOOT := $(BOOT_FILES)/shool.cfg $(BOOT_FILES)/shool.sum $(BOOT_FILES)/sho
 # Kernel fallback: PREVIOUS_KERNEL=path/to/a/known-good/rudracore.elf ships
 # it as /boot/rudracore-previous.elf (signed like the rest), and the
 # "previous" entry in shool.cfg (normal's fallback) starts it. Without it,
-# that entry is left out of the menu.
+# that entry is left out of the menu. The kernel must take Shool protocol v5
+# (this build's): an older one is refused by the loader and needs its own
+# boot image.
 ifneq ($(PREVIOUS_KERNEL),)
 STRIPPED += $(BOOT_FILES)/rudracore-previous.elf
 endif
@@ -506,9 +508,10 @@ run-secureboot: $(ISO) $(DISK) $(BUILD)/ovmf-vars-secureboot.fd
 		-drive if=pflash,format=raw,unit=1,file=$(BUILD)/ovmf-vars-secureboot.fd -nographic
 
 # Boots headless, saves the screen to build/screen.png and the serial log to
-# build/serial.log. Set FIRMWARE=uefi to boot through UEFI instead of BIOS.
+# build/serial.log. Set FIRMWARE=uefi to boot through UEFI instead of BIOS,
+# or USB=xhci to boot with a USB keyboard and mouse instead of PS/2 ones.
 shot: $(ISO) $(DISK) $(if $(ACPI_TEST),$(BUILD)/acpi-test.aml) $(if $(THERMAL_TEST),$(BUILD)/thermal-test.aml)
-	NIC=$(NIC) $(if $(ACPI_TEST),ACPI_TABLE=$(BUILD)/acpi-test.aml) \
+	NIC=$(NIC) USB=$(USB) $(if $(ACPI_TEST),ACPI_TABLE=$(BUILD)/acpi-test.aml) \
 		$(if $(THERMAL_TEST),ACPI_TABLE=$(BUILD)/thermal-test.aml) sh scripts/screenshot.sh $(ISO) $(BUILD) $(DISK) \
 		$(if $(filter uefi,$(FIRMWARE)),$(OVMF))
 

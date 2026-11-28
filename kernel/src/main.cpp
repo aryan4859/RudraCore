@@ -272,9 +272,9 @@ bool ahciHasDisk(Arch::Pci::Address a) {
 // Starts init, the root of userspace, and hands it the hardware: it decides
 // which driver gets what. The kernel itself never starts other programs.
 void startInit(Boot::Info const& info) {
-    Core::Object* handles[11] = {};
+    Core::Object* handles[13] = {};
     // init gets every right; it hands each driver only the ones it needs.
-    Core::Capability caps[11];
+    Core::Capability caps[13];
 
     if (info.hasFramebuffer) {
         auto const& fb = info.framebuffer;
@@ -353,6 +353,27 @@ void startInit(Boot::Info const& info) {
 
     Abi::Error code;
     char const* error = nullptr;
+
+    // USB: an xHCI host controller (every USB port on machines after ~2012),
+    // plus its interrupt line. The xhci program turns keyboards and mice
+    // into input events, like the PS/2 driver does.
+    Core::PciDevice* usb = Core::PciDevice::find(0x0C, 0x03, 0x30);
+    handles[Abi::INIT_HANDLE_USB - 1] = usb;
+    if (usb) {
+        u8 line = usb->irqLine;
+        bool usable = line > 2 and line < 16 and line != 8 and line != 12 and line != 13 and
+                      not Core::Irq::owned(line);
+        if (usable) {
+            Arch::Pic::setLevelTriggered(line);
+            handles[Abi::INIT_HANDLE_USB_IRQ - 1] = new Core::Irq(line);
+        }
+        log("[pci]  usb         xHCI controller ", Hex{usb->vendor, 4}, ":", Hex{usb->device, 4}, " at ",
+            usb->address.bus, ":", usb->address.device, ".", usb->address.function, ", irq ",
+            usable ? static_cast<u64>(line) : 0, usable ? "" : " (unusable: the driver will poll)");
+    } else {
+        log("[pci]  usb         no xHCI controller (USB input unavailable)");
+    }
+
     // Firmware access, for the acpi server (AML needs it): only with ACPI.
     if (info.acpiRsdp) {
         handles[Abi::INIT_HANDLE_FIRMWARE - 1] = new Core::Firmware();
@@ -366,14 +387,14 @@ void startInit(Boot::Info const& info) {
         }
     }
 
-    for (usize i = 0; i < 11; i++)
+    for (usize i = 0; i < 13; i++)
         caps[i] = {handles[i], Abi::RIGHTS_ALL, 0};
-    Core::Task* init = Programs::start("init", 4, caps, 11, code, error);
+    Core::Task* init = Programs::start("init", 4, caps, 13, code, error);
     if (not init)
         panic("can't start init: is init.elf in the boot image?");
     init->process->privilege = Core::Privilege::Root;
     log("[core] started init as task ", init->id, " with the framebuffer, PS/2 ports, keyboard and mouse irqs",
-        storage ? ", the disk controller" : "", network ? ", the network card" : "");
+        storage ? ", the disk controller" : "", network ? ", the network card" : "", usb ? ", the USB controller" : "");
 }
 
 } // namespace

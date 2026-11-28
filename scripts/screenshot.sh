@@ -16,6 +16,14 @@
 #   STEP=0.3      seconds between MONITOR commands (lower it for double clicks)
 #   ACPI_TABLE=build/acpi-test.aml  an extra ACPI table (the test battery and thermal zone)
 #   REPO=build/repo  serve this folder on port 8080 meanwhile (apt tests)
+#   USB=xhci  an xHCI controller with a USB keyboard and mouse. PS/2 stays,
+#             so a typed key arrives twice: once per driver. That's the test.
+#
+# With FIRMWARE=uefi, keep WAIT at 20 or more: the system reports a finished
+# boot (SYS_BOOT_COMPLETE) ten seconds after the shell starts, and that has
+# to happen before QEMU quits, or ShoolLoader's boot-attempt counter is left
+# behind (OVMF keeps UEFI variables in a NvVars file on the FAT disk, so it
+# survives into the next boot, which would then start in safe mode).
 set -eu
 
 ISO="$1"
@@ -43,10 +51,20 @@ if [ -n "${IOMMU:-}" ]; then
         IOMMU_DEVICE="-device intel-iommu,intremap=off" # VT-d without interrupt remapping
     fi
 fi
+
+# USB=xhci: an xHCI controller with a keyboard and a mouse. The PS/2 ones
+# stay (this QEMU can't turn them off), so a typed key arrives twice: once
+# through PS/2, once through USB. Doubled keys in the shot are the test.
+if [ "${USB:-}" = "xhci" ]; then
+    USB_DEVICE="-device qemu-xhci -device usb-kbd -device usb-mouse"
+else
+    USB_DEVICE=""
+fi
+
 # shellcheck disable=SC2086
 set -- -M q35 -m "$MEMORY" $IOMMU_DEVICE -cdrom "$ISO" -boot d \
     -drive "file=$DISK,format=raw,if=none,id=disk" -device ide-hd,drive=disk,bus=ide.0 \
-    -netdev user,id=net -device "${NIC:-e1000},netdev=net" \
+    -netdev user,id=net -device "${NIC:-e1000},netdev=net" $USB_DEVICE \
     -display none -serial "file:$OUT/serial.log" -monitor stdio
 if [ -n "${ACPI_TABLE:-}" ]; then
     set -- "$@" -acpitable "file=$ACPI_TABLE"

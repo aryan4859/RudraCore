@@ -199,6 +199,8 @@ void limitDevices() {
     Sys::restrictRights(Sys::INIT_HANDLE_KEYBOARD_IRQ, Sys::RIGHT_READ);
     Sys::restrictRights(Sys::INIT_HANDLE_MOUSE_IRQ, Sys::RIGHT_READ);
     Sys::restrictRights(Sys::INIT_HANDLE_FRAMEBUFFER, Sys::RIGHT_READ | Sys::RIGHT_WRITE);
+    Sys::restrictRights(Sys::INIT_HANDLE_USB, PCI);
+    Sys::restrictRights(Sys::INIT_HANDLE_USB_IRQ, Sys::RIGHT_READ);
 }
 
 int main() {
@@ -291,13 +293,35 @@ int main() {
     }
 
     // Input: the PS/2 driver gets the controller and both IRQs, and sends
-    // events to whoever holds the other end of `input`.
+    // events to whoever holds the other end of `input`. A USB keyboard or
+    // mouse sends the same events through the same channel: the xhci driver
+    // gets a send-only duplicate of the PS/2 driver's end (safe mode keeps
+    // the known-good minimum: PS/2 only, and so no USB driver).
     Channel input, driverEnd;
     Channel::createPair(input, driverEnd);
+    Sys::Handle usbEvents = 0;
+    Sys::DeviceInfo usb{};
+    if (info.bootMode != Sys::BOOT_SAFE and Sys::deviceInfo(Sys::INIT_HANDLE_USB, usb) == Sys::OK) {
+        long duplicate = Sys::duplicate(driverEnd.handle(), Sys::RIGHT_WRITE);
+        if (duplicate > 0)
+            usbEvents = static_cast<Sys::Handle>(duplicate);
+    }
     Sys::Handle ps2[] = {Sys::INIT_HANDLE_PS2_PORTS, Sys::INIT_HANDLE_KEYBOARD_IRQ,
                          Sys::INIT_HANDLE_MOUSE_IRQ, driverEnd.release()};
     if (Sys::spawn("ps2", ps2, 4) < 0)
         Sys::log("can't start the PS/2 driver");
+
+    if (usbEvents) {
+        // The IRQ handle exists only when the controller's line is usable;
+        // without it the xhci driver polls.
+        bool irq = Sys::restrictRights(Sys::INIT_HANDLE_USB_IRQ, Sys::RIGHT_READ) == Sys::OK;
+        Sys::Handle xhci[] = {Sys::INIT_HANDLE_USB, usbEvents, Sys::INIT_HANDLE_USB_IRQ};
+        long result = Sys::spawn("xhci", xhci, irq ? 3 : 2);
+        if (result == Sys::BAD_HANDLE)
+            result = Sys::spawn("xhci", xhci, 2); // no usable interrupt line: polled
+        if (result < 0)
+            Sys::log("can't start the USB driver");
+    }
 
     if (info.screenWidth == 0)
         echoKeyboard(input);

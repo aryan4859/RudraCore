@@ -18,7 +18,7 @@ namespace {
 volatile Shool::KernelHeader const shoolHeader = {
     .magic = Shool::KERNEL_MAGIC,
     .check = ~Shool::KERNEL_MAGIC,
-    .minVersion = Shool::MIN_VERSION, // (v3: no runtime services, so no boot-attempt counter)
+    .minVersion = Shool::MIN_VERSION,
     .maxVersion = Shool::VERSION,
 };
 
@@ -165,14 +165,13 @@ RegionType regionTypeFromShool(u32 type) {
 }
 
 void collectFromShool(Shool::BootInfo const& boot) {
-    bool v4 = boot.version == 4 and boot.size == sizeof(Shool::BootInfo);
-    info.protocolSupported = v4 or (boot.version == 3 and boot.size == Shool::V3_SIZE);
+    info.protocolSupported = boot.version == Shool::VERSION and boot.size == sizeof(Shool::BootInfo);
     if (not info.protocolSupported) {
         log("[boot] ShoolLoader speaks Shool protocol v", boot.version, ", this kernel v", Shool::MIN_VERSION, " to v",
             Shool::VERSION);
         return;
     }
-    info.efiRuntime = v4 ? boot.efiRuntime : 0;
+    info.efiRuntime = boot.efiRuntime;
 
     copyString(info.loaderName, sizeof(info.loaderName), boot.loaderName);
     copyString(info.loaderVersion, sizeof(info.loaderVersion), boot.loaderVersion);

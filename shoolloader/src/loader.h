@@ -109,7 +109,7 @@ struct Config {
 //     title = Bhairav OS           shown in the menu
 //     like = normal                copy an earlier entry's kernel and modules
 //     kernel = /boot/rudracore.elf (exactly once, or from `like`)
-//     module = /boot/init.elf      (up to 32, each once)
+//     module = /boot/init.elf      (up to 64, each once)
 //     mode = normal | safe | recovery
 //     diagnostic = yes | no        (as if D were held)
 //     fallback = safe              tried if this entry fails to load

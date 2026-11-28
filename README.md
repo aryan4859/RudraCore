@@ -73,7 +73,10 @@ make vm-images                         # build/bhairavos.vdi and .vmdk for Virtu
 make tls-negative                      # TLS 1.3 negative tests: misbehaving servers and a tampering proxy
 make shot ACPI_TEST=1                  # boot with a test battery, AC adapter and thermal zone (QEMU has none)
 make PREVIOUS_KERNEL=old/rudracore.elf # ship a known-good kernel as the boot menu's fallback entry
-make shot FIRMWARE=uefi WAIT=9         # boot through UEFI instead of BIOS
+make shot FIRMWARE=uefi WAIT=20     # boot through UEFI instead of BIOS (20 s so the boot
+                                    # attempt counter is cleared before QEMU quits)
+USB=xhci make shot                  # a USB keyboard and mouse next to the PS/2 ones: a typed
+                                    # key arrives twice (once per driver), which is the test
 STEP=0.1 MONITOR="..." make shot       # faster mouse commands (e.g. double clicks)
 NIC=rtl8139 make shot                  # a Realtek network card instead of the Intel one
 sh scripts/image-test.sh               # check the picture decoders against ImageMagick
@@ -121,8 +124,11 @@ numbers. Holding a handle is the permission to use the object:
 At boot the kernel starts one program, **init**, and gives it handles to the
 hardware. init starts every other program with only the handles it needs:
 the `ps2` driver gets the controller's ports and the keyboard and mouse IRQs
-plus a channel for input events; **KamalShell** gets the screen and the
-other end of that channel. The kernel finds the disk controller on the PCI
+plus a channel for input events; **KamalShell** gets the screen and the other
+end of that channel. A USB keyboard or mouse goes through the `xhci` driver,
+which init hands a send-only duplicate of the same channel, so the shell
+can't tell USB input from PS/2 input (safe mode starts no USB driver).
+The kernel finds the disk controller on the PCI
 bus; init gives it to the `ahci` driver, and connects `fs` to that driver.
 Likewise the network card and its interrupt go to `net`.
 When a program maps the screen, the kernel stops
@@ -389,7 +395,8 @@ The library every program links against (`userspace/kapalaframe/`):
 | `legacy/` | Earlier sources, kept for reference, not built |
 
 Programs today: `init` (root of userspace), `ps2` (keyboard and wheel
-mouse driver), `ahci` (disk driver), `fs` (file system), `e1000` and
+mouse driver), `xhci` (USB: xHCI controller, HID boot keyboards and mice),
+`ahci` (disk driver), `fs` (file system), `e1000` and
 `rtl8139` (network card drivers), `net` (TCP/IP), `kamalshell` (the
 desktop), the apps `browser`, `files`, `terminal`, `notes`, `monitor`,
 `store` and `about`, and `ipc-test`, `protect-test`, `fpu-test`, `fs-test`, `net-test`
@@ -439,11 +446,15 @@ Bhairav OS is built from scratch, one working step at a time:
     the web, `SYS_SPAWN_IMAGE`, the app grid, an SDK with two examples
 18. **apt** ✅: repositories, `apt update/search/install/remove/upgrade`,
     shared with the App Store; `make repo` / `make serve-repo`
+19. **USB input** ✅: an xHCI driver as its own program (controller reset,
+    command and event rings, the blocked-address device flow), HID boot
+    keyboards and mice sending the same events as the PS/2 driver, hot-plug;
+    the Shool protocol carries 64 boot modules now
 
-Next: checking HTTPS certificates (so the browser knows a site is real),
-TLS 1.2, progressive JPEG and WebP, text shaping for Indic scripts, NVMe
-disks and USB input (most new laptops), loading programs from disk, and
-multi-core.
+Next: TLS 1.2, progressive JPEG and WebP, text shaping for Indic scripts,
+USB mass storage and hubs, I2C touchpads, Wi-Fi, Bluetooth, loading programs
+from disk, and fine-grained locking (the kernel lock still serializes the
+kernel across CPUs).
 
 ## License
 
