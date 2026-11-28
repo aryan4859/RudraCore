@@ -1,14 +1,14 @@
 #pragma once
 
-// Kapalaframe: pictures. Decodes PNG, JPEG (baseline) and GIF (the first
-// frame) into RGBA pixels, and scales them.
+// Kapalaframe: pictures. Decodes PNG, JPEG (baseline and progressive) and
+// GIF (the first frame) into RGBA pixels, and scales them.
 //
 //   Image image;
 //   if (Image::decode(bytes, length, image)) {
 //       canvas.image({x, y}, image.pixels, image.width, image.height);
 //   }
 //
-// Progressive JPEGs, WebP and SVG aren't supported yet (decode fails).
+// WebP and SVG aren't supported yet (decode fails).
 
 namespace Kapala {
 

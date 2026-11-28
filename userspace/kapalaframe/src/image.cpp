@@ -530,7 +530,11 @@ bool decodePng(u8 const* data, u64 length, Image& out, u64 maxPixels) {
     return ok;
 }
 
-// MARK: JPEG (baseline)
+// MARK: JPEG (baseline and progressive)
+
+// The progressive decoder, below: one coefficient array per component that
+// every scan adds to, transformed once at the end.
+bool decodeJpegProgressive(u8 const* data, u64 length, Image& out, u64 maxPixels);
 
 namespace {
 
@@ -689,6 +693,38 @@ struct Component {
 
 u8 clamp(float v) { return static_cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f); }
 
+// Sample planes to an image, upsampling by repetition (shared by both JPEG
+// paths).
+bool jpegPlanesToImage(Component const* comps, int componentCount, int width, int height, int hMax, int vMax,
+                       bool adobeRgb, Image& out) {
+    if (not out.allocate(width, height))
+        return false;
+    for (int y = 0; y < height; y++) {
+        u8* o = out.pixels + static_cast<u64>(y) * width * 4;
+        for (int x = 0; x < width; x++, o += 4) {
+            float s[3];
+            for (int c = 0; c < componentCount; c++) {
+                int sx = x * comps[c].h / hMax, sy = y * comps[c].v / vMax;
+                s[c] = comps[c].plane[static_cast<u64>(sy) * comps[c].stride + sx];
+            }
+            if (componentCount == 1) {
+                o[0] = o[1] = o[2] = static_cast<u8>(s[0]);
+            } else if (adobeRgb) {
+                o[0] = static_cast<u8>(s[0]);
+                o[1] = static_cast<u8>(s[1]);
+                o[2] = static_cast<u8>(s[2]);
+            } else {
+                float Y = s[0], cb = s[1] - 128, cr = s[2] - 128;
+                o[0] = clamp(Y + 1.402f * cr);
+                o[1] = clamp(Y - 0.344136f * cb - 0.714136f * cr);
+                o[2] = clamp(Y + 1.772f * cb);
+            }
+            o[3] = 255;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool decodeJpeg(u8 const* data, u64 length, Image& out, u64 maxPixels) {
@@ -761,8 +797,10 @@ bool decodeJpeg(u8 const* data, u64 length, Image& out, u64 maxPixels) {
                     return false;
             }
             frame = true;
-        } else if (marker >= 0xC2 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
-            return false; // progressive, lossless or arithmetic: not supported
+        } else if (marker == 0xC2) { // progressive: a different road
+            return decodeJpegProgressive(data, length, out, maxPixels);
+        } else if (marker >= 0xC3 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) {
+            return false; // lossless, hierarchical or arithmetic: not supported
         } else if (marker == 0xDD) {
             restartInterval = seg[0] << 8 | seg[1];
         } else if (marker == 0xEE and segLength >= 12 and seg[0] == 'A' and seg[1] == 'd') {
@@ -875,35 +913,417 @@ bool decodeJpeg(u8 const* data, u64 length, Image& out, u64 maxPixels) {
     }
 
     if (ok)
-        ok = out.allocate(width, height);
-    if (ok) {
-        for (int y = 0; y < height; y++) {
-            u8* o = out.pixels + static_cast<u64>(y) * width * 4;
-            for (int x = 0; x < width; x++, o += 4) {
-                // Each component's sample for this pixel (upsampled by repetition).
-                float s[3];
-                for (int c = 0; c < componentCount; c++) {
-                    int sx = x * comps[c].h / hMax, sy = y * comps[c].v / vMax;
-                    s[c] = comps[c].plane[static_cast<u64>(sy) * comps[c].stride + sx];
+        ok = jpegPlanesToImage(comps, componentCount, width, height, hMax, vMax, adobeRgb, out);
+    for (int c = 0; c < componentCount; c++)
+        delete[] comps[c].plane;
+    return ok;
+}
+
+// MARK: JPEG (progressive)
+
+namespace {
+
+using i16 = short;
+
+// One component of a progressive frame: coefficients in natural (dezigzagged)
+// order, one 64-value block after another, kept across scans. Storage is on
+// the MCU-padded grid (the frame's), while non-interleaved scans walk the
+// component's own smaller grid.
+struct Progressive {
+    int id = 0, h = 1, v = 1, quant = 0;
+    int blocksX = 0, blocksY = 0; // the component's own grid
+    int paddedX = 0, paddedY = 0; // the MCU grid (storage)
+    i16* coefficients = nullptr;
+    int stride = 0; // samples per row of the output plane
+    u8* plane = nullptr;
+};
+
+int ceilDiv(int a, int b) { return (a + b - 1) / b; }
+
+// One block's DC, first pass (ITU-T T.81 G.1.2.1): a Huffman-coded
+// difference onto the predictor, scaled by Al.
+void dcFirst(JpegBits& in, JpegHuffman const& table, int& predictor, i16* block, int al, bool& ok) {
+    int t = decodeJpegSymbol(in, table);
+    if (t < 0 or t > 15) {
+        ok = false;
+        return;
+    }
+    predictor += extend(in.bits(t), t);
+    block[0] = static_cast<i16>(predictor << al);
+}
+
+// One block's DC refinement (T.81 G.1.2.2): one bit, set onto the value.
+void dcRefine(JpegBits& in, i16* block, int al) {
+    if (in.bit())
+        block[0] = static_cast<i16>(block[0] | 1 << al);
+}
+
+// One block's AC band, first pass (T.81 G.1.2.3), with end-of-band runs:
+// an (r, 0) symbol ends this block and the next 2^r-1 + appended ones too.
+void acFirst(JpegBits& in, JpegHuffman const& table, i16* block, int ss, int se, int al, int& eobRun, bool& ok) {
+    if (eobRun > 0) { // a block the run already covers
+        eobRun--;
+        return;
+    }
+    for (int k = ss; k <= se;) {
+        int rs = decodeJpegSymbol(in, table);
+        if (rs < 0) {
+            ok = false;
+            return;
+        }
+        int r = rs >> 4, s = rs & 15;
+        if (s) {
+            k += r;
+            if (k > se) {
+                ok = false;
+                return;
+            }
+            block[ZIGZAG[k]] = static_cast<i16>(extend(in.bits(s), s) << al);
+            k++;
+        } else if (r == 15) {
+            k += 16; // sixteen zeroes
+        } else { // end of band, with a run of blocks after it
+            eobRun = (1 << r) + (r ? in.bits(r) : 0);
+            eobRun--; // this block is one of them
+            return;
+        }
+    }
+}
+
+// One block's AC band, refinement pass (T.81 G.1.2.4), following the
+// published algorithm (libjpeg's jdphuff.c, the reference formulation of
+// the annex): Huffman symbols place new coefficients at still-zero
+// positions and skip over nonzero ones while appending a correction bit to
+// each; an end-of-band run does the same for the rest of the block and the
+// blocks it covers. A coefficient's Al bit being set marks it new, so it
+// never takes two corrections in one scan.
+void acRefine(JpegBits& in, JpegHuffman const& table, i16* block, int ss, int se, int al, int& eobRun, bool& ok) {
+    i16 p1 = static_cast<i16>(1 << al), m1 = static_cast<i16>(-(1 << al));
+    int k = ss;
+    if (eobRun == 0) {
+        for (; k <= se; k++) {
+            int rs = decodeJpegSymbol(in, table);
+            if (rs < 0) {
+                ok = false;
+                return;
+            }
+            int r = rs >> 4, s = rs & 15;
+            i16 value = 0;
+            if (s) {
+                if (s != 1) { // the size of a new coefficient is always 1
+                    ok = false;
+                    return;
                 }
-                if (componentCount == 1) {
-                    o[0] = o[1] = o[2] = static_cast<u8>(s[0]);
-                } else if (adobeRgb) {
-                    o[0] = static_cast<u8>(s[0]);
-                    o[1] = static_cast<u8>(s[1]);
-                    o[2] = static_cast<u8>(s[2]);
-                } else {
-                    float Y = s[0], cb = s[1] - 128, cr = s[2] - 128;
-                    o[0] = clamp(Y + 1.402f * cr);
-                    o[1] = clamp(Y - 0.344136f * cb - 0.714136f * cr);
-                    o[2] = clamp(Y + 1.772f * cb);
+                value = in.bit() ? p1 : m1;
+            } else if (r != 15) { // end of band, from here on (k stays: the
+                eobRun = (1 << r) + (r ? in.bits(r) : 0); // tail loop starts here)
+                break;
+            }
+            // Over the nonzero coefficients (a correction bit each) and r
+            // more zero ones; k lands on where a new coefficient goes.
+            do {
+                i16& coefficient = block[ZIGZAG[k]];
+                if (coefficient != 0) {
+                    if (in.bit() and (coefficient & p1) == 0)
+                        coefficient = static_cast<i16>(coefficient + (coefficient >= 0 ? p1 : m1));
+                } else if (--r < 0) {
+                    break;
                 }
-                o[3] = 255;
+                k++;
+            } while (k <= se);
+            if (value) {
+                if (k > se) { // a new coefficient needs a place inside the band
+                    ok = false;
+                    return;
+                }
+                block[ZIGZAG[k]] = value;
             }
         }
     }
-    for (int c = 0; c < componentCount; c++)
+    if (eobRun > 0) { // correction bits for the rest of the band
+        for (; k <= se; k++) {
+            i16& coefficient = block[ZIGZAG[k]];
+            if (coefficient != 0 and in.bit() and (coefficient & p1) == 0)
+                coefficient = static_cast<i16>(coefficient + (coefficient >= 0 ? p1 : m1));
+        }
+        eobRun--;
+    }
+}
+
+} // namespace
+
+// A progressive JPEG (frame marker 0xC2): scans that each cover a band of
+// coefficients, some refining earlier ones bit by bit (successive
+// approximation), all decoded into one coefficient array per component
+// before the IDCT runs once at the end.
+bool decodeJpegProgressive(u8 const* data, u64 length, Image& out, u64 maxPixels) {
+    u16 quant[4][64] = {};
+    JpegHuffman dc[4], ac[4];
+    for (int i = 0; i < 4; i++)
+        dc[i].present = ac[i].present = false;
+    Progressive comps[4];
+    int componentCount = 0, width = 0, height = 0, restartInterval = 0;
+    bool frame = false, adobeRgb = false, ok = true, allocated = false;
+    u64 at = 2;
+
+    while (ok and at + 4 <= length) {
+        if (data[at] != 0xFF) {
+            at++;
+            continue;
+        }
+        u8 marker = data[at + 1];
+        if (marker == 0xFF) {
+            at++;
+            continue;
+        }
+        if (marker == 0xD8 or (marker >= 0xD0 and marker <= 0xD7)) {
+            at += 2;
+            continue;
+        }
+        if (marker == 0xD9)
+            break; // EOI: the image is complete
+        u64 len = static_cast<u64>(data[at + 2] << 8 | data[at + 3]);
+        u8 const* seg = data + at + 4;
+        if (at + 2 + len > length or len < 2) {
+            ok = false;
+            break;
+        }
+        u64 segLength = len - 2;
+
+        if (marker == 0xDB) { // quantization tables
+            for (u64 p = 0; p < segLength;) {
+                if (p + 1 > segLength) {
+                    ok = false;
+                    break;
+                }
+                int precision = seg[p] >> 4, id = seg[p] & 3;
+                p++;
+                for (int k = 0; k < 64 and ok; k++) {
+                    if (p + (precision ? 2u : 1u) > segLength) {
+                        ok = false;
+                        break;
+                    }
+                    quant[id][k] = precision ? static_cast<u16>(seg[p] << 8 | seg[p + 1]) : seg[p];
+                    p += precision ? 2 : 1;
+                }
+            }
+        } else if (marker == 0xC4) { // Huffman tables
+            for (u64 p = 0; p + 17 <= segLength;) {
+                int tableClass = seg[p] >> 4, id = seg[p] & 3;
+                u8 const* counts = seg + p + 1;
+                int total = 0;
+                for (int i = 0; i < 16; i++)
+                    total += counts[i];
+                if (p + 17 + static_cast<u64>(total) > segLength) {
+                    ok = false;
+                    break;
+                }
+                buildJpegHuffman(tableClass ? ac[id] : dc[id], counts, seg + p + 17, total);
+                p += 17 + static_cast<u64>(total);
+            }
+        } else if (marker == 0xC2) { // the frame
+            if (frame or seg[0] != 8 or segLength < 6) {
+                ok = false;
+            } else {
+                height = seg[1] << 8 | seg[2];
+                width = seg[3] << 8 | seg[4];
+                componentCount = seg[5];
+                if (componentCount != 1 and componentCount != 3)
+                    ok = false;
+                if (static_cast<u64>(width) * static_cast<u64>(height) > maxPixels)
+                    ok = false;
+                for (int i = 0; i < componentCount and ok; i++) {
+                    if (6 + static_cast<u64>(i) * 3 + 3 > segLength) {
+                        ok = false;
+                        break;
+                    }
+                    comps[i].id = seg[6 + i * 3];
+                    comps[i].h = seg[7 + i * 3] >> 4;
+                    comps[i].v = seg[7 + i * 3] & 15;
+                    comps[i].quant = seg[8 + i * 3] & 3;
+                    if (comps[i].h < 1 or comps[i].h > 4 or comps[i].v < 1 or comps[i].v > 4)
+                        ok = false;
+                }
+                frame = true;
+            }
+        } else if (marker == 0xDD) {
+            restartInterval = seg[0] << 8 | seg[1];
+        } else if (marker == 0xEE and segLength >= 12 and seg[0] == 'A' and seg[1] == 'd') {
+            adobeRgb = seg[11] == 0 and componentCount == 3;
+        } else if (marker == 0xDA) { // a scan: decode its bands into the coefficients
+            if (not frame or segLength < 1 + static_cast<u64>(seg[0]) * 2 + 3) {
+                ok = false;
+                break;
+            }
+            int scanComponents = seg[0];
+            int indices[4];
+            int tables[4];
+            int ss = seg[1 + scanComponents * 2], se = seg[2 + scanComponents * 2];
+            int ah = seg[3 + scanComponents * 2] >> 4, al = seg[3 + scanComponents * 2] & 15;
+            for (int i = 0; i < scanComponents; i++) {
+                int id = seg[1 + i * 2];
+                tables[i] = seg[2 + i * 2];
+                indices[i] = -1;
+                for (int c = 0; c < componentCount; c++)
+                    if (comps[c].id == id)
+                        indices[i] = c;
+                if (indices[i] < 0 or (tables[i] >> 4) > 3 or (tables[i] & 3) > 3)
+                    ok = false;
+            }
+            // What the scan covers must be sane (T.81 B.2.3): DC bands touch
+            // only the first coefficient; AC bands are one component; a
+            // refinement's Al is one below its Ah.
+            if (ss > se or se > 63 or (ss == 0 and se != 0) or ah > 13 or al > 13 or
+                (ah != 0 and al != ah - 1) or (ss != 0 and scanComponents != 1))
+                ok = false;
+            for (int i = 0; i < scanComponents and ok; i++)
+                if (indices[i] < 0 or (ss == 0 and ah == 0 and not dc[tables[i] >> 4].present) or
+                    (ss != 0 and not ac[tables[i] & 3].present))
+                    ok = false;
+            if (not ok)
+                break;
+
+            if (not allocated) { // coefficient arrays, on the frame's MCU grid
+                int hMax = 1, vMax = 1;
+                for (int c = 0; c < componentCount; c++) {
+                    hMax = comps[c].h > hMax ? comps[c].h : hMax;
+                    vMax = comps[c].v > vMax ? comps[c].v : vMax;
+                }
+                int mcusX = ceilDiv(width, 8 * hMax), mcusY = ceilDiv(height, 8 * vMax);
+                for (int c = 0; c < componentCount and ok; c++) {
+                    comps[c].paddedX = mcusX * comps[c].h;
+                    comps[c].paddedY = mcusY * comps[c].v;
+                    comps[c].blocksX = ceilDiv(ceilDiv(width * comps[c].h, hMax), 8);
+                    comps[c].blocksY = ceilDiv(ceilDiv(height * comps[c].v, vMax), 8);
+                    comps[c].stride = comps[c].paddedX * 8;
+                    comps[c].coefficients =
+                        new i16[static_cast<u64>(comps[c].paddedX) * comps[c].paddedY * 64]();
+                    if (not comps[c].coefficients)
+                        ok = false;
+                }
+                if (ok)
+                    allocated = true;
+            }
+            if (not ok)
+                break;
+
+            // The scan's blocks: an interleaved scan follows the frame's
+            // MCU grid; a single-component scan follows the component's own
+            // (smaller) grid, one block per MCU for restarts.
+            JpegBits in{data, length, at + 2 + len};
+            int eobRun = 0, restarts = restartInterval;
+            int predictors[4] = {};
+            bool interleaved = scanComponents > 1;
+            int hMax = 1, vMax = 1;
+            for (int c = 0; c < componentCount; c++) {
+                hMax = comps[c].h > hMax ? comps[c].h : hMax;
+                vMax = comps[c].v > vMax ? comps[c].v : vMax;
+            }
+            int gridX = interleaved ? ceilDiv(width, 8 * hMax) : comps[indices[0]].blocksX;
+            int gridY = interleaved ? ceilDiv(height, 8 * vMax) : comps[indices[0]].blocksY;
+            for (int by = 0; by < gridY and ok; by++) {
+                for (int bx = 0; bx < gridX and ok; bx++) {
+                    if (restartInterval and restarts == 0) {
+                        in.reset();
+                        for (int i = 0; i < scanComponents; i++)
+                            predictors[i] = 0;
+                        eobRun = 0;
+                        restarts = restartInterval;
+                    }
+                    if (restartInterval)
+                        restarts--;
+                    if (ss == 0 and ah == 0) { // DC first
+                        for (int i = 0; i < scanComponents and ok; i++) {
+                            int c = indices[i];
+                            int blockX = interleaved ? bx * comps[c].h : bx;
+                            int blockY = interleaved ? by * comps[c].v : by;
+                            for (int v = 0; v < (interleaved ? comps[c].v : 1) and ok; v++)
+                                for (int h = 0; h < (interleaved ? comps[c].h : 1) and ok; h++)
+                                    dcFirst(in, dc[tables[i] >> 4], predictors[i],
+                                            comps[c].coefficients +
+                                                (static_cast<u64>(blockY + v) * comps[c].paddedX + blockX + h) * 64,
+                                            al, ok);
+                        }
+                    } else if (ss == 0) { // DC refinement
+                        for (int i = 0; i < scanComponents; i++) {
+                            int c = indices[i];
+                            int blockX = interleaved ? bx * comps[c].h : bx;
+                            int blockY = interleaved ? by * comps[c].v : by;
+                            for (int v = 0; v < (interleaved ? comps[c].v : 1); v++)
+                                for (int h = 0; h < (interleaved ? comps[c].h : 1); h++)
+                                    dcRefine(in, comps[c].coefficients +
+                                                     (static_cast<u64>(blockY + v) * comps[c].paddedX + blockX + h) * 64,
+                                             al);
+                        }
+                    } else if (ah == 0) { // AC first
+                        int c = indices[0];
+                        acFirst(in, ac[tables[0] & 3],
+                                comps[c].coefficients + (static_cast<u64>(by) * comps[c].paddedX + bx) * 64, ss, se,
+                                al, eobRun, ok);
+                    } else { // AC refinement
+                        int c = indices[0];
+                        acRefine(in, ac[tables[0] & 3],
+                                 comps[c].coefficients + (static_cast<u64>(by) * comps[c].paddedX + bx) * 64, ss, se,
+                                 al, eobRun, ok);
+                    }
+                }
+            }
+
+            // The next marker after this scan's data.
+            u64 next = in.at;
+            while (next + 1 < length and
+                   (data[next] != 0xFF or data[next + 1] == 0x00 or (data[next + 1] >= 0xD0 and data[next + 1] <= 0xD7)))
+                next++;
+            at = next;
+            continue;
+        }
+        at += 2 + len;
+    }
+
+    // All scans are in: dequantize, inverse-transform, and color-convert,
+    // just like the baseline path after its single scan.
+    if (ok and allocated and frame) {
+        Component views[4] = {};
+        for (int c = 0; c < componentCount; c++) {
+            comps[c].plane = new u8[static_cast<u64>(comps[c].stride) * comps[c].paddedY * 8]();
+            if (not comps[c].plane)
+                ok = false;
+        }
+        float block[64];
+        u8 samples[64];
+        for (int c = 0; c < componentCount and ok; c++) {
+            for (int by = 0; by < comps[c].paddedY and ok; by++) {
+                for (int bx = 0; bx < comps[c].paddedX and ok; bx++) {
+                    i16* coefficients = comps[c].coefficients + (static_cast<u64>(by) * comps[c].paddedX + bx) * 64;
+                    for (int k = 0; k < 64; k++) // k runs in zigzag order, as the
+                        // quantization tables do; the coefficients are natural-ordered.
+                        block[ZIGZAG[k]] = static_cast<float>(coefficients[ZIGZAG[k]]) * quant[comps[c].quant][k];
+                    idct(block, samples);
+                    for (int y = 0; y < 8; y++)
+                        memcpy(comps[c].plane + static_cast<u64>(by * 8 + y) * comps[c].stride + bx * 8, samples + y * 8,
+                               8);
+                }
+            }
+            views[c].id = comps[c].id;
+            views[c].h = comps[c].h;
+            views[c].v = comps[c].v;
+            views[c].plane = comps[c].plane;
+            views[c].stride = comps[c].stride;
+        }
+        int hMax = 1, vMax = 1;
+        for (int c = 0; c < componentCount; c++) {
+            hMax = comps[c].h > hMax ? comps[c].h : hMax;
+            vMax = comps[c].v > vMax ? comps[c].v : vMax;
+        }
+        if (ok)
+            ok = jpegPlanesToImage(views, componentCount, width, height, hMax, vMax, adobeRgb, out);
+    } else if (ok) {
+        ok = false; // no frame, or no scan data
+    }
+    for (int c = 0; c < componentCount; c++) {
+        delete[] comps[c].coefficients;
         delete[] comps[c].plane;
+    }
     return ok;
 }
 

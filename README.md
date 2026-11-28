@@ -349,10 +349,10 @@ Pillow (see the script). DejaVu's license is in `assets/DEJAVU-LICENSE`.
 Scripts that need shaping (Devanagari, Arabic) aren't supported yet.
 
 **Pictures:** `Kapala::Image` (`kapala/image.h`) decodes PNG (every color
-type and depth, interlaced too), baseline JPEG and GIF (the first frame),
-with its own inflate (zlib), and scales smoothly. `scripts/image-test.sh`
-compares every decoder with ImageMagick, pixel by pixel. Progressive
-JPEG, WebP and SVG aren't supported yet.
+type and depth, interlaced too), baseline **and progressive** JPEG, and GIF
+(the first frame), with its own inflate (zlib), and scales smoothly.
+`scripts/image-test.sh` compares every decoder with ImageMagick, pixel by
+pixel. **WebP and SVG aren't supported yet.**
 
 ## Kapalaframe
 
@@ -464,7 +464,12 @@ Bhairav OS is built from scratch, one working step at a time:
     a TLS 1.2-only site at every boot, and two 1.2 controls in
     `make tls-negative`
 
-Next: progressive JPEG and WebP, text shaping for Indic scripts,
+21. **Progressive JPEG** ✅: the full ITU-T T.81 annex — scans over
+    coefficient bands, DC and AC first passes, end-of-band runs, and
+    successive approximation with correction bits — checked against
+    ImageMagick pixel by pixel
+
+Next: WebP, text shaping for Indic scripts,
 USB mass storage and hubs, I2C touchpads, Wi-Fi, Bluetooth, loading
 programs from disk, TLS 1.0/1.1, session resumption and revocation
 checking, and fine-grained locking (the kernel lock still serializes the
