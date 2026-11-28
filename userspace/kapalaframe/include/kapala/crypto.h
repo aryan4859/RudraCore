@@ -105,6 +105,14 @@ bool ecdsaVerify(int curveBits, u8 const* point, u64 pointLength, u8 const* r, u
 void x25519(u8 out[32], u8 const scalar[32], u8 const point[32]);
 void x25519Base(u8 out[32], u8 const scalar[32]);
 
+// ECDH on P-256 (X9.63): the client side of TLS 1.2's ECDHE. The secret is
+// 32 big-endian bytes, reduced mod the group order (and refused if it ends
+// up zero); points are uncompressed (04 x y). p256Public makes the public
+// half; p256Shared is the x coordinate of the secret times the peer's
+// point, and refuses a point that isn't on the curve.
+bool p256Public(u8 const secret[32], u8 publicKey[65]);
+bool p256Shared(u8 const secret[32], u8 const peer[65], u8 out[32]);
+
 // MARK: Authenticated encryption (AEAD), 12-byte nonces, 16-byte tags
 
 // Encrypts `length` bytes into out (which gets length + 16 bytes).

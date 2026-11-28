@@ -70,7 +70,8 @@ IOMMU=dma-only make shot               # VT-d without interrupt remapping
 make run-secureboot                    # UEFI Secure Boot on, only this build's key enrolled (build/secureboot.cer)
 make disk-image                        # build/bhairavos.img: GPT disk (ESP + data partition) for a USB stick or disk
 make vm-images                         # build/bhairavos.vdi and .vmdk for VirtualBox and VMware (see docs/HARDWARE.md)
-make tls-negative                      # TLS 1.3 negative tests: misbehaving servers and a tampering proxy
+make tls-negative                      # 16 misbehaving TLS servers and a tampering proxy (all must be
+                                        # refused) plus controls, two of which speak only TLS 1.2
 make shot ACPI_TEST=1                  # boot with a test battery, AC adapter and thermal zone (QEMU has none)
 make PREVIOUS_KERNEL=old/rudracore.elf # ship a known-good kernel as the boot menu's fallback entry
 make shot FIRMWARE=uefi WAIT=20     # boot through UEFI instead of BIOS (20 s so the boot
@@ -231,19 +232,26 @@ every boot.
 
 ### HTTPS
 
-`Kapala::Tls` (`kapala/tls.h`) speaks **TLS 1.3** over a TCP socket:
-X25519 key exchange and ChaCha20-Poly1305 or AES-128-GCM encryption. The
-cryptography (`kapala/crypto.h`: SHA-256, HMAC, HKDF, X25519,
+`Kapala::Tls` (`kapala/tls.h`) speaks **TLS 1.3** (RFC 8446), falling back
+to **TLS 1.2** (RFC 5246) for servers that have no 1.3. Key exchange is
+X25519, or P-256 ECDH when the server picks it (OpenSSL servers with an
+ECDSA certificate ask for it); ciphers are ChaCha20-Poly1305 or AES-128-GCM
+in 1.3 and AES-128-GCM in 1.2. The server must prove it's the site: a
+certificate chain to a trusted root (Mozilla's, in `roots.bin`), valid
+now, naming the host, and a signature from that certificate's key
+(CertificateVerify in 1.3, the signed ServerKeyExchange in 1.2). The
+cryptography (`kapala/crypto.h`: SHA-256, HMAC, HKDF, X25519, P-256 ECDH,
 ChaCha20-Poly1305, AES-GCM) is written from scratch, and `tls-test`
 checks it against the published test vectors at every boot, then makes
-real HTTPS connections. Keys come from the kernel's random number
-generator (`SYS_RANDOM`): ChaCha20, stirred with RDRAND when the CPU has
-it and with cycle-counter timing at every interrupt.
+real HTTPS connections (including a TLS 1.2-only one). Keys come from the
+kernel's random number generator (`SYS_RANDOM`): ChaCha20, stirred with
+RDRAND when the CPU has it and with cycle-counter timing at every
+interrupt.
 
-**Not yet:** the server's certificate isn't checked, so a connection is
-private from eavesdroppers but can't prove it reaches the real site (an
-attacker in the middle could pretend to be it). The browser says so.
-Servers that only speak TLS 1.2 don't work yet.
+**Not yet:** TLS 1.0/1.1 (old appliances), session resumption, and OCSP or
+CRL revocation checking. `make tls-negative` runs 16 misbehaving servers
+and a tampering proxy that the client must refuse, and controls it must
+accept — two of which speak only TLS 1.2.
 
 ## Bhairav Browser
 
@@ -451,9 +459,15 @@ Bhairav OS is built from scratch, one working step at a time:
     keyboards and mice sending the same events as the PS/2 driver, hot-plug;
     the Shool protocol carries 64 boot modules now
 
-Next: TLS 1.2, progressive JPEG and WebP, text shaping for Indic scripts,
-USB mass storage and hubs, I2C touchpads, Wi-Fi, Bluetooth, loading programs
-from disk, and fine-grained locking (the kernel lock still serializes the
+20. **TLS 1.2** ✅: RFC 5246 with ECDHE (X25519, and P-256 for servers that
+    ask), AES-128-GCM, RSA and ECDSA certificates verified like in 1.3;
+    a TLS 1.2-only site at every boot, and two 1.2 controls in
+    `make tls-negative`
+
+Next: progressive JPEG and WebP, text shaping for Indic scripts,
+USB mass storage and hubs, I2C touchpads, Wi-Fi, Bluetooth, loading
+programs from disk, TLS 1.0/1.1, session resumption and revocation
+checking, and fine-grained locking (the kernel lock still serializes the
 kernel across CPUs).
 
 ## License

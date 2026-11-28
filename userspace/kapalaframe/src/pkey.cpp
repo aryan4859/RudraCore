@@ -555,4 +555,124 @@ bool ecdsaVerify(int curveBits, u8 const* point, u64 pointLength, u8 const* r, u
     return compare(x, rr, k) == 0;
 }
 
+// MARK: ECDH (P-256)
+
+namespace {
+
+// r = scalar * p, the same ladder ecdsaVerify uses. The scalar is plain
+// (not Montgomery) little-endian limbs.
+void p256Multiply(Point& r, Group const& g, u32 const* scalar, Point const& p) {
+    Point acc{};
+    for (int bit = 32 * g.field.k - 1; bit >= 0; bit--) {
+        g.dbl(acc, acc);
+        if ((scalar[bit / 32] >> (bit % 32)) & 1)
+            g.add(acc, acc, p);
+    }
+    r = acc;
+}
+
+// The P-256 group set up: field, order, b, and the generator. Built per
+// call, like ecdsaVerify does it.
+struct P256Group {
+    Group g;
+    Modulus order;
+    Point gen{};
+
+    P256Group() {
+        u8 bytes[32];
+        hexBytes(P256.p, bytes, 32);
+        g.field.init(bytes, 32);
+        hexBytes(P256.n, bytes, 32);
+        order.init(bytes, 32);
+        Limbs plain;
+        hexBytes(P256.b, bytes, 32);
+        fromBytes(plain, g.field.k, bytes, 32);
+        g.field.toMont(g.b, plain);
+        hexBytes(P256.gx, bytes, 32);
+        fromBytes(plain, g.field.k, bytes, 32);
+        g.field.toMont(gen.x, plain);
+        hexBytes(P256.gy, bytes, 32);
+        fromBytes(plain, g.field.k, bytes, 32);
+        g.field.toMont(gen.y, plain);
+        memcpy(gen.z, g.field.one, sizeof(gen.z));
+    }
+
+    // The scalar, reduced mod the order and checked non-zero.
+    bool scalar(Limbs& d, u8 const secret[32]) const {
+        if (not fromBytes(d, g.field.k, secret, 32))
+            return false;
+        if (compare(d, order.m, g.field.k) >= 0)
+            subtract(d, order.m, g.field.k); // (enough: the order is over 2^255)
+        return not isZero(d, g.field.k);
+    }
+
+    // A peer point, checked to be a proper curve point (P-256 has cofactor
+    // 1, so on-curve is complete validation).
+    bool peer(Point& q, u8 const point[65]) const {
+        Limbs plain;
+        if (not fromBytes(plain, g.field.k, point + 1, 32) or compare(plain, g.field.m, g.field.k) >= 0)
+            return false;
+        g.field.toMont(q.x, plain);
+        if (not fromBytes(plain, g.field.k, point + 1 + 32, 32) or compare(plain, g.field.m, g.field.k) >= 0)
+            return false;
+        g.field.toMont(q.y, plain);
+        memcpy(q.z, g.field.one, sizeof(q.z));
+        return g.onCurve(q.x, q.y);
+    }
+
+    // Affine coordinates of a product: x = X / Z^2, y = Y / Z^3.
+    bool affine(Limbs& x, Limbs& y, Point const& p) const {
+        if (isZero(p.z, g.field.k))
+            return false;
+        Limbs z2, z3, zi;
+        g.field.mul(z2, p.z, p.z);
+        g.field.mul(z3, z2, p.z);
+        g.field.inverse(zi, z2);
+        g.field.mul(x, p.x, zi);
+        g.field.fromMont(x, x);
+        g.field.inverse(zi, z3);
+        g.field.mul(y, p.y, zi);
+        g.field.fromMont(y, y);
+        return true;
+    }
+};
+
+} // namespace
+
+bool p256Public(u8 const secret[32], u8 publicKey[65]) {
+    P256Group p;
+    Limbs d;
+    if (not p.scalar(d, secret))
+        return false;
+    Point product;
+    p256Multiply(product, p.g, d, p.gen);
+    Limbs x, y;
+    if (not p.affine(x, y, product))
+        return false;
+    publicKey[0] = 4;
+    toBytes(publicKey + 1, 32, x, p.g.field.k);
+    toBytes(publicKey + 1 + 32, 32, y, p.g.field.k);
+    wipe(d, sizeof(d));
+    return true;
+}
+
+bool p256Shared(u8 const secret[32], u8 const peer[65], u8 out[32]) {
+    P256Group p;
+    Limbs d;
+    if (not p.scalar(d, secret))
+        return false;
+    Point q;
+    if (not p.peer(q, peer))
+        return false;
+    Point product;
+    p256Multiply(product, p.g, d, q);
+    Limbs x, y;
+    if (not p.affine(x, y, product)) // (a peer point whose product is infinity)
+        return false;
+    toBytes(out, 32, x, p.g.field.k);
+    wipe(d, sizeof(d));
+    wipe(&q, sizeof(q));
+    return true;
+}
+
 } // namespace Kapala::Crypto

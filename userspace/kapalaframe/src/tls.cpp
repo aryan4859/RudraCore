@@ -203,6 +203,7 @@ long Tls::sendRecord(u8 type, u8 const* data, u64 length) {
                 total = n + 1 + 16;
                 header[3] = static_cast<u8>(total >> 8);
                 header[4] = static_cast<u8>(total);
+                memcpy(nonce, _write.iv, 12);
                 for (int i = 0; i < 8; i++)
                     nonce[4 + i] ^= static_cast<u8>(_write.sequence >> (56 - 8 * i));
                 _write.sequence++;
@@ -282,7 +283,7 @@ bool Tls::decrypt(Direction& d, u8 const* header, u8* data, u64& length, u8& typ
         aad[10] = header[2];
         aad[11] = static_cast<u8>(plainLength >> 8);
         aad[12] = static_cast<u8>(plainLength);
-        memmove(data, data + 8, plainLength);
+        memmove(data, data + 8, plainLength + 16); // ciphertext and tag, over the explicit nonce
         if (not C::aesGcmOpen(d.key, nonce, aad, 13, data, plainLength, data))
             return false;
         type = header[0];
@@ -422,14 +423,16 @@ long Tls::connect(Net& net, long socket, char const* host) {
         w.end(list, 2);
         w.end(e, 2);
     }
-    w.u16(43); // supported_versions: TLS 1.3
-    w.u16(3);
-    w.u8_(2);
+    w.u16(43); // supported_versions: TLS 1.3 first, and TLS 1.2 for older servers
+    w.u16(5);
+    w.u8_(4);
     w.u16(0x0304);
-    w.u16(10); // supported_groups: x25519
+    w.u16(0x0303);
+    w.u16(10); // supported_groups: x25519, and P-256 for TLS 1.2 servers
+    w.u16(6);
     w.u16(4);
-    w.u16(2);
     w.u16(0x001d);
+    w.u16(0x0017);
     { // signature_algorithms (what certificates may be signed with)
         static constexpr unsigned short SCHEMES[] = {0x0403, 0x0804, 0x0401, 0x0503, 0x0805,
                                                      0x0501, 0x0806, 0x0601, 0x0807};
@@ -666,14 +669,19 @@ long Tls::connect(Net& net, long socket, char const* host) {
 // the key by signing its key exchange (our two randoms and the X25519
 // parameters), which is 1.2's equivalent of CertificateVerify. Everything
 // the keys come from goes through the 1.2 PRF.
-long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serverRandom, u8* secretKey,
+long Tls::connectTls12(char const* host, u8 const* helloRandom, u8 const* serverHelloRandom, u8* secretKey,
                        u8 const* publicKey, Crypto::Sha256& transcript) {
     _tls12 = true;
+    // Copies: both randoms point into the handshake buffer, which moves as
+    // the next messages are read in (the 1.3 code only uses them in place).
+    u8 clientRandom[32], serverRandom[32];
+    memcpy(clientRandom, helloRandom, 32);
+    memcpy(serverRandom, serverHelloRandom, 32);
 
     // Certificate, ServerKeyExchange, maybe a CertificateRequest, then
     // ServerHelloDone — each kind at most once.
-    bool haveCertificate = false, haveKey = false;
-    u8 serverKey[32];
+    bool haveCertificate = false, haveKey = false, p256Group = false;
+    u8 serverPoint[65];
     for (;;) {
         u8 type;
         u8* message;
@@ -692,15 +700,26 @@ long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serve
         } else if (type == SERVER_KEY_EXCHANGE) {
             if (not haveCertificate or haveKey)
                 return fail("the server's key exchange came at the wrong time", Sys::INVALID_ARGUMENT);
+            // The group and its point, then a signature over both randoms
+            // and them by the certificate's key (1.2's equivalent of
+            // CertificateVerify). OpenSSL servers with an ECDSA certificate
+            // only accept clients that offer the certificate's curve here.
             u8 const* p = message + 4;
             u8 const* end = message + length;
-            if (p + 4 + 32 > end or p[0] != 3 or get16(p + 1) != 0x001d or p[3] != 32)
-                return fail("the server's key exchange isn't X25519", Sys::INVALID_ARGUMENT);
-            memcpy(serverKey, p + 4, 32);
-            u8 const* q = p + 4 + 32;
+            if (p + 4 > end or p[0] != 3)
+                return fail("the server's key exchange isn't a named curve", Sys::INVALID_ARGUMENT);
+            unsigned short group = get16(p + 1);
+            u64 pointLength = group == 0x001d ? 32 : group == 0x0017 ? 65 : 0;
+            if (pointLength == 0)
+                return fail("the server's key exchange isn't X25519 or P-256", Sys::INVALID_ARGUMENT);
+            p256Group = pointLength == 65;
+            if (p[3] != pointLength or p + 4 + pointLength + 4 > end)
+                return fail("the server's key exchange is malformed", Sys::INVALID_ARGUMENT);
+            memcpy(serverPoint, p + 4, pointLength);
+            u8 const* q = p + 4 + pointLength;
             unsigned short scheme = get16(q);
             u64 signatureLength = get16(q + 2);
-            if (q + 4 > end or q + 4 + signatureLength != end)
+            if (q + 4 + signatureLength != end)
                 return fail("the server's key exchange signature is malformed", Sys::INVALID_ARGUMENT);
             static constexpr unsigned short SCHEMES[] = {0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
                                                          0x0806, 0x0601, 0x0807};
@@ -710,12 +729,15 @@ long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serve
             if (not known)
                 return fail("the server signed its key with an algorithm we didn't offer",
                             Sys::INVALID_ARGUMENT);
-            u8 content[32 + 32 + 4 + 32]; // both randoms, then the X25519 parameters
+            if (p256Group and serverPoint[0] != 4)
+                return fail("the server's key isn't an uncompressed point", Sys::INVALID_ARGUMENT);
+            u8 content[32 + 32 + 4 + 65]; // both randoms, then the group parameters
             memcpy(content, clientRandom, 32);
             memcpy(content + 32, serverRandom, 32);
-            memcpy(content + 64, p, 4 + 32);
+            memcpy(content + 64, p, 4 + pointLength);
             if (char const* why = X509::verifyHandshakeSignature(_chain.certs[0], _chain.lengths[0], scheme,
-                                                                  q + 4, signatureLength, content, sizeof(content)))
+                                                                  q + 4, signatureLength, content,
+                                                                  64 + 4 + pointLength))
                 return fail(why, Sys::ACCESS_DENIED);
             _verified = true;
             _cipher = scheme == 0x0403 or scheme == 0x0503 ? "TLS 1.2, ECDHE-ECDSA, AES-128-GCM"
@@ -732,15 +754,29 @@ long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serve
         transcript.update(message, length);
     }
 
-    // The shared secret, and the keys the 1.2 PRF derives from it: the
-    // master secret from the pre-master secret, then the key block
-    // (client and server write keys, and the fixed IV halves).
-    u8 shared[32];
-    C::x25519(shared, secretKey, serverKey);
-    C::wipe(secretKey, 32);
-    u8 zeros[32] = {};
-    if (C::equal(shared, zeros, 32))
-        return fail("the server's key is invalid", Sys::INVALID_ARGUMENT);
+    // The shared secret, and our half for the ClientKeyExchange: X25519,
+    // or P-256 when that's the group the server picked.
+    u8 shared[32], clientPoint[65];
+    u64 pointLength;
+    if (p256Group) {
+        u8 p256Secret[32];
+        if (Sys::random(p256Secret, 32) != Sys::OK)
+            return fail("the system has no healthy random number source", Sys::IO_ERROR); // fail closed
+        if (not C::p256Public(p256Secret, clientPoint))
+            return fail("the P-256 key couldn't be made", Sys::INVALID_ARGUMENT);
+        if (not C::p256Shared(p256Secret, serverPoint, shared))
+            return fail("the server's key is invalid", Sys::INVALID_ARGUMENT);
+        C::wipe(p256Secret, sizeof(p256Secret));
+        pointLength = 65;
+    } else {
+        C::x25519(shared, secretKey, serverPoint);
+        C::wipe(secretKey, 32);
+        u8 zeros[32] = {};
+        if (C::equal(shared, zeros, 32))
+            return fail("the server's key is invalid", Sys::INVALID_ARGUMENT);
+        memcpy(clientPoint, publicKey, 32);
+        pointLength = 32;
+    }
     u8 master[48];
     {
         u8 randoms[64];
@@ -763,11 +799,14 @@ long Tls::connectTls12(char const* host, u8 const* clientRandom, u8 const* serve
         C::wipe(keyBlock, sizeof(keyBlock));
     }
 
-    // ClientKeyExchange, then our ChangeCipherSpec and Finished.
-    u8 exchange[4 + 1 + 32] = {CLIENT_KEY_EXCHANGE, 0, 0, 33, 32};
-    memcpy(exchange + 5, publicKey, 32);
-    transcript.update(exchange, sizeof(exchange));
-    long r = sendRecord(HANDSHAKE, exchange, sizeof(exchange));
+    // ClientKeyExchange (our half of the key exchange), then our
+    // ChangeCipherSpec and Finished.
+    u8 exchange[4 + 1 + 65] = {CLIENT_KEY_EXCHANGE, 0, 0, 0, 0};
+    exchange[3] = static_cast<u8>(1 + pointLength);
+    exchange[4] = static_cast<u8>(pointLength);
+    memcpy(exchange + 5, clientPoint, pointLength);
+    transcript.update(exchange, 5 + pointLength);
+    long r = sendRecord(HANDSHAKE, exchange, 5 + pointLength);
     if (r < 0)
         return fail("couldn't send the key exchange", r);
     u8 change = 1;
@@ -849,14 +888,18 @@ long Tls::checkCertificates(u8 const* message, u64 length, char const* host, boo
             return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
         u64 n = get24(p);
         p += 3;
-        if (p + n + 2 > listEnd)
+        if (p + n > listEnd)
             return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
         if (_chain.count < X509::MAX_CHAIN) {
             _chain.certs[_chain.count] = p;
             _chain.lengths[_chain.count++] = n;
         }
         p += n;
-        p += 2 + get16(p); // extensions
+        if (tls13) { // 1.3 only: each certificate carries an extensions block
+            if (p + 2 > listEnd)
+                return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);
+            p += 2 + get16(p);
+        }
     }
     if (p != listEnd)
         return fail("the server's Certificate message is malformed", Sys::INVALID_ARGUMENT);

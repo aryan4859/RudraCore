@@ -364,7 +364,7 @@ int main() {
         Sys::log("tls check: no network, skipping HTTPS");
         return 0;
     }
-    static constexpr char const* HOSTS[] = {"example.com", "www.wikipedia.org"};
+    static constexpr char const* HOSTS[] = {"example.com", "www.wikipedia.org", "tls-v1-2.badssl.com"};
     for (char const* host : HOSTS) {
         Text<200> detail;
         long status = fetch(net, host, detail);

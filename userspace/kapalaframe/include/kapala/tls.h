@@ -73,7 +73,7 @@ private:
     };
 
     long fail(char const* why, long code);
-    long connectTls12(char const* host, u8 const* clientRandom, u8 const* serverRandom, u8* secretKey,
+    long connectTls12(char const* host, u8 const* helloRandom, u8 const* serverHelloRandom, u8* secretKey,
                       u8 const* publicKey, Crypto::Sha256& transcript);
     long readRecord(u8& type, u8*& data, unsigned long& length, unsigned timeoutMs);
     long sendRecord(u8 type, u8 const* data, unsigned long length);

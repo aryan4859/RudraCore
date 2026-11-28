@@ -445,6 +445,11 @@ char const* verifyHandshakeSignature(unsigned char const* leaf, unsigned long le
     case 0x0805: good = verifyWith(cert, Kind::RsaPss, C::Hash::Sha384, data, sig); break;
     case 0x0806: good = verifyWith(cert, Kind::RsaPss, C::Hash::Sha512, data, sig); break;
     case 0x0807: good = verifyWith(cert, Kind::Ed25519, C::Hash::Sha512, data, sig); break;
+    // RSA PKCS #1 is allowed in TLS 1.2's ServerKeyExchange (not in 1.3's
+    // CertificateVerify, which is why these weren't here before).
+    case 0x0401: good = verifyWith(cert, Kind::RsaPkcs1, C::Hash::Sha256, data, sig); break;
+    case 0x0501: good = verifyWith(cert, Kind::RsaPkcs1, C::Hash::Sha384, data, sig); break;
+    case 0x0601: good = verifyWith(cert, Kind::RsaPkcs1, C::Hash::Sha512, data, sig); break;
     default: return "the server signed with a scheme we don't check";
     }
     return good ? nullptr : "the server's signature doesn't match its certificate";
